@@ -16,6 +16,8 @@ This also installs `tigr_dmiv` v0.3.17.
 ## Known limits
 
 - The software fallback decodes 1080p at only 10 to 15 fps (one thread, on the tested device).
+- DaoMai 0.2.52 cannot build a program that creates a decoder but never calls `decode`
+  (error `unknown field ..._ColocatedMotion.identities`).
 - It uses private modules of `tigr_dmiv`, so that dependency is pinned to exactly v0.3.17.
 - Not verified: ARMv7 on a device, decoders of other vendors, I420 codec output, a real
   `INSUFFICIENT_RESOURCE` (1100) error, live streams, and Android API 29 itself.
