@@ -23,4 +23,4 @@
 These are private paths: dmiv has no public incremental decoder API. Any other
 dmiv version has to be re-tested before the pin moves.
 
-No system code is vendored; the Android part calls the NDK libraries of the device.
+Licence: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). No system code is vendored; the Android part calls the NDK libraries of the device.

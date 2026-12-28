@@ -5,13 +5,21 @@ H.264 decoding on Android in pure Tigr: the hardware decoder through NDK AMediaC
 [tigr_dmiv](https://github.com/conkiubebong/tigr_dmiv) 0.3.17 when the hardware one
 cannot be opened or fails mid-stream. Built with DaoMai 0.2.52.
 
-Status: not released yet.
-
 ## Install
 
-Needs `tigr_dmiv` v0.3.17 (`daomai install tigr_dmiv`). Until a release exists, put this
-repository on the module path with `--path <this repository>`.
+```
+daomai install tigr_mediacodec
+```
 
+This also installs `tigr_dmiv` v0.3.17.
+
+## Known limits
+
+- The software fallback decodes 1080p at only 10 to 15 fps (one thread, on the tested device).
+- It uses private modules of `tigr_dmiv`, so that dependency is pinned to exactly v0.3.17.
+- Not verified: ARMv7 on a device, decoders of other vendors, I420 codec output, a real
+  `INSUFFICIENT_RESOURCE` (1100) error, live streams, and Android API 29 itself.
+  Hardware decoding has run on one arm64 device only.
 ## Use
 
 ```python
@@ -119,4 +127,4 @@ decoding of it.
 
 ## Licence
 
-Not chosen yet.
+MIT OR Apache-2.0, at your option: `mediacodec/LICENSE-MIT` and `mediacodec/LICENSE-APACHE`.
