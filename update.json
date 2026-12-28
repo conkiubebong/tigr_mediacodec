@@ -1,0 +1,32 @@
+{
+  "name": "tigr_mediacodec",
+  "description": "Android hardware H.264 decoding through NDK AMediaCodec, with fallback to the tigr_dmiv software decoder.",
+  "summary": "H.264 decoding on Android with MediaCodec hardware and automatic software fallback: feed access units, pull I420 or NV12 frames with timestamps.",
+  "domain": "video-audio",
+  "use_when": "Decode H.264 on Android using the hardware codec without losing pictures when it is unavailable or fails; for Windows hardware decoding use tigr_mfdecode.",
+  "keywords": [
+    "mediacodec",
+    "android",
+    "h264",
+    "hardware decode",
+    "video decoder",
+    "nv12",
+    "i420",
+    "annex b",
+    "avcc"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "dependencies": {
+        "tigr_dmiv": "v0.3.17"
+      }
+    }
+  },
+  "imports": [
+    "mediacodec"
+  ],
+  "verified_targets": [
+    "android-arm64"
+  ]
+}

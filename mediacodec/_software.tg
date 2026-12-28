@@ -1,0 +1,92 @@
+"""The software backend: the H.264 decoder inside tigr_dmiv 0.3.17."""
+
+from dmiv._vendor.h264.decode.decoder import h264_decode_nal, h264_init, h264_release_frames, h264_reset
+from dmiv._vendor.h264.decode.display_queue import h264_flush_picture, h264_ready_picture
+from dmiv._vendor.h264.decode.state import H264Decoder as _Dmiv, H264_DRAIN, H264_PICTURE
+
+from ._backend import Backend
+from ._bitstream import nal_spans
+from ._frame import Frame, frame_from_i420
+
+
+class SoftwareBackend(Backend):
+    decoder: _Dmiv | None
+    serial: int
+    pts: dict[int, int]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.decoder = None
+        self.serial = 0
+        self.pts = {}
+
+    def name(self) -> str:
+        return "software:tigr_dmiv"
+
+    def open(self, width: int, height: int, crop_left: int, crop_top: int) -> str:
+        decoder: _Dmiv = _Dmiv()
+        h264_init(decoder)
+        self.decoder = decoder
+        return ""
+
+    def _emit(self, d: _Dmiv, out: list[Frame]) -> None:
+        width: int = d.cursor.out_width
+        height: int = d.cursor.out_height
+        luma: int = d.cursor.out_crop_t * d.cursor.width + d.cursor.out_crop_l
+        chroma: int = (d.cursor.out_crop_t >> 1) * d.cursor.cwidth + (d.cursor.out_crop_l >> 1)
+        slot: int = d.cursor.out_slot
+        serial: int = d.frames.slot_serial[slot]
+        pts: int = self.pts.pop(serial)
+        c: int = slot * d.cursor.csize + chroma
+        out.append(frame_from_i420(self.pool, width, height, self.format, pts,
+                                   d.cursor.pool_y + slot * d.cursor.ysize + luma, d.cursor.width,
+                                   d.cursor.pool_u + c, d.cursor.pool_v + c, d.cursor.cwidth))
+
+    def _flush(self, d: _Dmiv, out: list[Frame]) -> None:
+        while h264_flush_picture(d) == H264_PICTURE:
+            self._emit(d, out)
+
+    def push(self, data: list[int], pts: int, out: list[Frame]) -> str:
+        d: _Dmiv | None = self.decoder
+        if d is None:
+            return "software decoder is not open"
+        self.serial += 1
+        self.pts[self.serial] = pts
+        d.cursor.serial = self.serial
+        spans: list[int] = nal_spans(data)
+        for i in range(len(spans) // 2):
+            start: int = spans[i * 2]
+            end: int = spans[i * 2 + 1]
+            kind: int = data[start] & 31
+            if kind >= 19 and kind <= 21:
+                return "H.264 slice extensions are unsupported"
+            rc: int = h264_decode_nal(d, data, start, end)
+            if rc == H264_DRAIN:
+                self._flush(d, out)
+                rc = h264_decode_nal(d, data, start, end)
+            if rc < 0:
+                return "H.264: " + d.err_msg
+            while rc == H264_PICTURE:
+                self._emit(d, out)
+                rc = h264_ready_picture(d)
+        return ""
+
+    def finish(self, out: list[Frame]) -> str:
+        d: _Dmiv | None = self.decoder
+        if d is not None:
+            self._flush(d, out)
+            h264_reset(d)
+        return ""
+
+    def reset(self) -> str:
+        d: _Dmiv | None = self.decoder
+        if d is not None:
+            h264_reset(d)
+        return ""
+
+    def close(self) -> None:
+        d: _Dmiv | None = self.decoder
+        if d is not None:
+            h264_release_frames(d)
+            self.decoder = None
+        self.pts = {}

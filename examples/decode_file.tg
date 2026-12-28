@@ -1,0 +1,171 @@
+"""Decode a .mp4/.mov (H.264 track) or raw Annex B .h264 file on Android and write the
+pictures to stdout, or only time it. MP4 demuxing is tigr_dmiv's.
+
+    decode_file FILE [--yuv] [--nv12] [--software] [--codec NAME] [--stop-at N] [--repeat N]
+
+--yuv       write the raw pictures to stdout (otherwise a one-line timing report)
+--nv12      NV12 output instead of I420
+--software  do not use MediaCodec
+--codec     use this MediaCodec decoder by name
+--stop-at   test hook: stop the codec behind the decoder's back before unit N, so that
+            the hardware fails mid-stream
+--repeat    decode the file this many times with one decoder
+"""
+
+import fs
+import mem
+import sys
+import time
+
+from dmiv import Mp4PacketIndex, mp4_track_packets, probe_bytes
+from dmiv._avc import _AvcConfig, _avc_configurations
+
+from mediacodec import Frame, H264Decoder, I420, NV12, split_access_units
+from mediacodec.android import MediaCodecBackend
+from mediacodec.android._ffi import AMediaCodec_stop
+
+
+@extern("C", dll="libc.so", name="write")
+def c_write(fd: i32, buffer: isize, count: usize) -> isize:
+    pass
+
+
+class StoppingBackend(MediaCodecBackend):
+    stop_at: int
+    pushes: int
+
+    def __init__(self, codec_name: str, stop_at: int) -> None:
+        super().__init__(codec_name)
+        self.stop_at = stop_at
+        self.pushes = 0
+
+    def push(self, data: list[int], pts: int, out: list[Frame]) -> str:
+        self.pushes += 1
+        if self.pushes == self.stop_at and self.codec != 0:
+            AMediaCodec_stop(i64(self.codec).wrapping_into(isize))
+        return super().push(data, pts, out)
+
+
+class Output:
+    write: bool
+    frames: int
+    ordered: bool
+    last: int
+    width: int
+    height: int
+
+    def __init__(self, write: bool) -> None:
+        self.write = write
+        self.frames = 0
+        self.ordered = True
+        self.last = -1
+        self.width = 0
+        self.height = 0
+
+    def take(self, frames: list[Frame]) -> None:
+        for frame in frames:
+            self.frames += 1
+            self.ordered = self.ordered and frame.pts > self.last
+            self.last = frame.pts
+            self.width = frame.width
+            self.height = frame.height
+            if self.write:
+                at: int = 0
+                while at < frame.size:
+                    wrote: int = int(c_write(i32(1), i64(frame.address + at).wrapping_into(isize), usize(frame.size - at)).wrapping_into(i64))
+                    if wrote <= 0:
+                        sys.exit(6)
+                    at += wrote
+            frame.release()
+
+
+def video_track(data: list[int]) -> int:
+    info = probe_bytes(data)
+    for i in range(len(info.tracks)):
+        if info.tracks[i].kind == "video":
+            return i
+    raise ValueError("no video track")
+
+
+def main() -> None:
+    args: list[str] = sys.argv[1:]
+    path: str = ""
+    write: bool = False
+    format: int = I420
+    software: bool = False
+    codec_name: str = ""
+    stop_at: int = 0
+    repeat: int = 1
+    i: int = 0
+    while i < len(args):
+        a: str = args[i]
+        if a == "--yuv":
+            write = True
+        elif a == "--nv12":
+            format = NV12
+        elif a == "--software":
+            software = True
+        elif a == "--codec":
+            i += 1
+            codec_name = args[i]
+        elif a == "--stop-at":
+            i += 1
+            stop_at = int(args[i])
+        elif a == "--repeat":
+            i += 1
+            repeat = int(args[i])
+        else:
+            path = a
+        i += 1
+    data: list[int] = fs.read_bytes(path)
+    units: list[list[int]] = []
+    times: list[int] = []
+    length_size: int = 0
+    sets: list[int] = []
+    if path.endswith(".h264"):
+        starts: list[int] = split_access_units(data)
+        for u in range(len(starts) - 1):
+            units.append(data[starts[u]:starts[u + 1]])
+            times.append(u * 33333)
+    else:
+        index: Mp4PacketIndex = mp4_track_packets(data, video_track(data))
+        config: _AvcConfig = _avc_configurations(data, index, 0)[0]
+        length_size = config.length_bytes
+        sets = config.parameter_sets
+        for packet in index.packets:
+            units.append(data[packet.offset:packet.offset + packet.size])
+            times.append(packet.pts * 1000000 // index.timescale)
+    lowest: int = 0
+    highest: int = 0
+    for u2 in range(len(times)):
+        lowest = min(lowest, times[u2])
+        highest = max(highest, times[u2])
+    decoder: H264Decoder
+    if software:
+        decoder = H264Decoder(None, format)
+    elif stop_at > 0:
+        decoder = H264Decoder(StoppingBackend(codec_name, stop_at), format)
+    else:
+        decoder = H264Decoder(MediaCodecBackend(codec_name), format)
+    if length_size > 0:
+        decoder.configure_avc(length_size, sets)
+    output: Output = Output(write)
+    name: str = ""
+    began: float = time.perf_counter()
+    for pass_number in range(repeat):
+        output.last = -1
+        for u3 in range(len(units)):
+            output.take(decoder.decode(units[u3], times[u3] - lowest))
+        name = decoder.backend_name()
+        output.take(decoder.flush())
+    seconds: float = time.perf_counter() - began
+    if not write:
+        print("backend=" + name + " hardware=" + str(decoder.is_hardware()) + " units=" + str(len(units) * repeat)
+              + " frames=" + str(output.frames) + " size=" + str(output.width) + "x" + str(output.height)
+              + " fps=" + str(output.frames / seconds) + " ordered=" + str(output.ordered)
+              + " fallbacks=" + str(decoder.fallbacks) + " gaps=" + str(decoder.gaps)
+              + " reason=" + decoder.fallback_reason)
+    decoder.close()
+
+
+main()

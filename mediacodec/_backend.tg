@@ -1,0 +1,42 @@
+"""What a decoding backend provides. Every method that can fail returns "" or the reason."""
+
+from ._frame import Frame, FramePool
+
+
+class Backend:
+    pool: FramePool
+    format: int
+
+    def __init__(self) -> None:
+        self.pool = FramePool()
+        self.format = 0
+
+    def bind(self, pool: FramePool, format: int) -> None:
+        """Called once by the decoder before open()."""
+        self.pool = pool
+        self.format = format
+
+    def name(self) -> str:
+        return "none"
+
+    def is_hardware(self) -> bool:
+        return False
+
+    def open(self, width: int, height: int, crop_left: int, crop_top: int) -> str:
+        """Create the codec for a stream of this cropped size."""
+        return ""
+
+    def push(self, data: list[int], pts: int, out: list[Frame]) -> str:
+        """Decode one Annex B access unit; append the pictures that became ready."""
+        return ""
+
+    def finish(self, out: list[Frame]) -> str:
+        """End of stream: append every delayed picture."""
+        return ""
+
+    def reset(self) -> str:
+        """Discard delayed pictures; the next unit pushed is an IDR."""
+        return ""
+
+    def close(self) -> None:
+        pass

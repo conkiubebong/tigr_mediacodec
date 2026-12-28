@@ -1,0 +1,10 @@
+"""H.264 decoding with a hardware backend and an automatic software fallback.
+
+Portable part: this package. Android hardware: `from mediacodec.android import open_h264_decoder`.
+"""
+
+from ._backend import Backend
+from ._bitstream import AvcConfig, parse_avcc, split_access_units
+from ._decoder import H264Decoder
+from ._frame import Frame, FramePool, I420, NV12, frame_from_i420, frame_from_nv12
+from ._software import SoftwareBackend

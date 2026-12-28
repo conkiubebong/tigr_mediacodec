@@ -1,0 +1,398 @@
+"""Access-unit intake and the fallback from the hardware backend to the software decoder."""
+
+import mem
+
+from ._backend import Backend
+from ._bitstream import AvcConfig, head_spans, length_prefixed_to_annexb, nal_spans, parse_avcc, sps_geometry
+from ._frame import Frame, FramePool, I420
+from ._software import SoftwareBackend
+
+_MAX_PARAMETER_SETS: int = 32
+
+
+class _Unit:
+    """A logged access unit, kept in raw memory so that software can decode it again."""
+    address: int
+    size: int
+    pts: int
+    idr: bool
+    delivered: bool
+
+    def __init__(self, data: list[int], pts: int, idr: bool) -> None:
+        self.size = len(data)
+        self.pts = pts
+        self.idr = idr
+        self.delivered = False
+        self.address = mem.alloc(self.size)
+        at: int = 0
+        while at + 4 <= self.size:
+            mem.write_u32(self.address + at,
+                          data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24))
+            at += 4
+        while at < self.size:
+            mem.write_u8(self.address + at, data[at])
+            at += 1
+
+    def data(self) -> list[int]:
+        out: list[int] = []
+        out.resize(self.size)
+        for i in range(self.size):
+            out[i] = mem.read_u8(self.address + i)
+        return out
+
+    def free(self) -> None:
+        mem.free(self.address)
+        self.address = 0
+
+
+class H264Decoder:
+    """Feed one access unit per call, in decode order; get pictures in display order.
+
+    With a hardware backend, a failure to open it or an error while decoding switches to the
+    software decoder for the rest of this object's life. The access units since the last IDR
+    that still has undelivered pictures are decoded again in software, so no picture is lost
+    or repeated. If that group is larger than `replay_limit` bytes it is not kept: decoding
+    then resumes at the next IDR and `gaps` counts such losses.
+    """
+    format: int
+    replay_limit: int
+    hardware: Backend | None
+    software: Backend
+    active: Backend | None
+    fallbacks: int
+    fallback_reason: str
+    dropped: int
+    gaps: int
+    length_size: int
+    pool: FramePool
+    params: list[list[int]]
+    prefix: list[int]
+    log: list[_Unit]
+    log_bytes: int
+    complete: bool
+    started: bool
+    closed: bool
+
+    def __init__(self, hardware: Backend | None = None, format: int = I420,
+                 replay_limit: int = 67108864, software: Backend | None = None) -> None:
+        self.format = format
+        self.replay_limit = replay_limit
+        self.hardware = hardware
+        if software is None:
+            self.software = SoftwareBackend()
+        else:
+            self.software = software
+        self.active = None
+        self.fallbacks = 0
+        self.fallback_reason = ""
+        self.dropped = 0
+        self.gaps = 0
+        self.length_size = 0
+        self.pool = FramePool()
+        self.params = []
+        self.prefix = []
+        self.log = []
+        self.log_bytes = 0
+        self.complete = False
+        self.started = False
+        self.closed = False
+
+    def backend_name(self) -> str:
+        """The backend in use; "none" before the first IDR unit."""
+        b: Backend | None = self.active
+        if b is None:
+            return "none"
+        return b.name()
+
+    def is_hardware(self) -> bool:
+        b: Backend | None = self.active
+        return b is not None and b.is_hardware()
+
+    # --- AVCC -----------------------------------------------------------
+
+    def configure_avc(self, length_size: int, parameter_sets: list[int]) -> None:
+        """Following units carry `length_size`-byte NAL lengths (0 for Annex B);
+        `parameter_sets` are the out-of-band SPS and PPS in Annex B form."""
+        if length_size != 0 and length_size != 1 and length_size != 2 and length_size != 4:
+            raise ValueError("NAL length size must be 0, 1, 2 or 4")
+        self.length_size = length_size
+        self._remember(parameter_sets, nal_spans(parameter_sets))
+
+    def configure_avcc(self, record: list[int]) -> None:
+        """Take an avcC record (MP4 sample description, FLV, RTMP)."""
+        config: AvcConfig = parse_avcc(record)
+        self.configure_avc(config.length_size, config.parameter_sets)
+
+    def _remember(self, data: list[int], spans: list[int]) -> None:
+        for i in range(len(spans) // 2):
+            start: int = spans[i * 2]
+            end: int = spans[i * 2 + 1]
+            kind: int = data[start] & 31
+            if kind == 7 or kind == 8:
+                nal: list[int] = [0, 0, 0, 1]
+                for k in range(start, end):
+                    nal.append(data[k])
+                for j in range(len(self.params)):
+                    if self.params[j] == nal:
+                        self.params.pop(j)
+                        break
+                self.params.append(nal)
+                if len(self.params) > _MAX_PARAMETER_SETS:
+                    self.params.pop(0)
+
+    # --- backend choice -------------------------------------------------
+
+    def _geometry(self) -> list[int]:
+        i: int = len(self.params) - 1
+        while i >= 0:
+            nal: list[int] = self.params[i]
+            if (nal[4] & 31) == 7:
+                found: list[int] = sps_geometry(nal, 4, len(nal))
+                if len(found) > 0:
+                    return found
+            i -= 1
+        return [1920, 1080, 0, 0]
+
+    def _open(self) -> None:
+        g: list[int] = self._geometry()
+        hardware: Backend | None = self.hardware
+        if hardware is not None and self.fallbacks == 0:
+            hardware.bind(self.pool, self.format)
+            why: str = hardware.open(g[0], g[1], g[2], g[3])
+            if why == "":
+                self.active = hardware
+                return
+            hardware.close()
+            self.fallbacks = 1
+            self.fallback_reason = why
+        self._open_software(g)
+
+    def _open_software(self, g: list[int]) -> None:
+        self.software.bind(self.pool, self.format)
+        why: str = self.software.open(g[0], g[1], g[2], g[3])
+        if why != "":
+            raise ValueError("no decoder could be opened: " + why)
+        self.active = self.software
+
+    # --- replay log -----------------------------------------------------
+
+    def _drop_front(self, count: int) -> None:
+        for _ in range(count):
+            unit: _Unit = self.log.pop(0)
+            self.log_bytes -= unit.size
+            unit.free()
+
+    def _clear_log(self) -> None:
+        self._drop_front(len(self.log))
+        self.complete = False
+
+    def _last_idr(self) -> int:
+        i: int = len(self.log) - 1
+        while i > 0:
+            if self.log[i].idr:
+                return i
+            i -= 1
+        return 0
+
+    def _trim(self) -> None:
+        """Forget what precedes an IDR once it can no longer produce a picture: all of it was
+        delivered, or a picture from the IDR or later was (display order never goes back
+        across an IDR)."""
+        k: int = self._last_idr()
+        if k == 0:
+            return
+        before: bool = True
+        after: bool = False
+        for i in range(len(self.log)):
+            if i < k:
+                before = before and self.log[i].delivered
+            elif self.log[i].delivered:
+                after = True
+        if before or after:
+            self._drop_front(k)
+
+    def _record(self, data: list[int], pts: int, idr: bool) -> None:
+        if self.active is self.software:
+            return
+        if idr:
+            self.complete = True
+        if not self.complete:
+            return
+        self.log.append(_Unit(data, pts, idr))
+        self.log_bytes += len(data)
+        if self.log_bytes > self.replay_limit:
+            self._drop_front(self._last_idr())
+            if self.log_bytes > self.replay_limit:
+                self._clear_log()
+
+    def _delivered(self, out: list[Frame], first: int) -> None:
+        for f in range(first, len(out)):
+            pts: int = out[f].pts
+            for unit in self.log:
+                if unit.pts == pts and not unit.delivered:
+                    unit.delivered = True
+                    break
+        if first < len(out):
+            self._trim()
+
+    # --- fallback -------------------------------------------------------
+
+    def _fail(self, why: str, out: list[Frame]) -> None:
+        """The hardware backend reported `why`: move to software."""
+        failed: Backend | None = self.active
+        if failed is not None:
+            failed.close()
+        self.active = None
+        self.fallbacks += 1
+        self.fallback_reason = why
+        geometry: list[int] = self._geometry()
+        self._open_software(geometry)
+        if not self.complete:
+            # nothing to replay from: wait for the next IDR
+            self.started = False
+            return
+        software: Backend = self.software
+        made: list[Frame] = []
+        for i in range(len(self.log)):
+            replayed: list[int] = self.log[i].data()
+            error: str = software.push(replayed, self.log[i].pts, made)
+            self._keep_new(made, out)
+            made = []
+            if error != "":
+                self._clear_log()
+                self.started = False
+                raise ValueError(error + " (software replay after: " + why + ")")
+
+    def _keep_new(self, made: list[Frame], out: list[Frame]) -> None:
+        """Of the replayed pictures keep those the hardware had not delivered."""
+        for frame in made:
+            fresh: bool = True
+            for unit in self.log:
+                if unit.pts == frame.pts:
+                    fresh = not unit.delivered
+                    unit.delivered = True
+                    break
+            if fresh:
+                out.append(frame)
+            else:
+                frame.release()
+
+    def _software_failed(self, why: str, out: list[Frame]) -> None:
+        self.started = False
+        for frame in out:
+            frame.release()
+        raise ValueError(why)
+
+    # --- decoding -------------------------------------------------------
+
+    def decode(self, data: list[int], pts: int) -> list[Frame]:
+        """One access unit (all NAL units of one picture) with its presentation time, which
+        must be unique among the pictures in flight. Returns the pictures now ready, in
+        display order; release() each. Raises ValueError for bytes the software decoder
+        rejects; decoding then resumes at the next IDR."""
+        if self.closed:
+            raise ValueError("decoder is closed")
+        if self.length_size > 0:
+            data = length_prefixed_to_annexb(data, self.length_size)
+        spans: list[int] = head_spans(data)
+        vcl: bool = False
+        idr: bool = False
+        sps: bool = False
+        pps: bool = False
+        for i in range(len(spans) // 2):
+            kind: int = data[spans[i * 2]] & 31
+            if kind >= 1 and kind <= 5:
+                vcl = True
+                idr = idr or kind == 5
+            sps = sps or kind == 7
+            pps = pps or kind == 8
+        out: list[Frame] = []
+        if not vcl:
+            # parameter sets and SEI on their own travel with the next picture
+            self._remember(data, spans)
+            self.prefix.extend(data)
+            return out
+        unit: list[int] = data
+        missing: bool = idr and not (sps and pps) and len(self.params) > 0
+        if missing or len(self.prefix) > 0:
+            unit = []
+            if missing:
+                for nal in self.params:
+                    unit.extend(nal)
+            unit.extend(self.prefix)
+            unit.extend(data)
+            self.prefix = []
+        self._remember(data, spans)
+        if not self.started:
+            if not idr:
+                self.dropped += 1
+                return out
+            self.started = True
+        if self.active is None:
+            self._open()
+        for logged in self.log:
+            if logged.pts == pts and not logged.delivered:
+                raise ValueError("presentation time " + str(pts) + " is already in flight")
+        self._record(unit, pts, idr)
+        backend: Backend | None = self.active
+        if backend is None:
+            return out
+        why: str = backend.push(unit, pts, out)
+        self._delivered(out, 0)
+        if why != "":
+            if backend is self.software:
+                self._software_failed(why, out)
+            if not self.complete:
+                self.gaps += 1
+            self._fail(why, out)
+        return out
+
+    def flush(self) -> list[Frame]:
+        """End of stream: every delayed picture. The next unit decoded must be an IDR."""
+        if self.closed:
+            raise ValueError("decoder is closed")
+        out: list[Frame] = []
+        backend: Backend | None = self.active
+        if backend is None:
+            return out
+        why: str = backend.finish(out)
+        self._delivered(out, 0)
+        if why != "":
+            if backend is self.software:
+                self._software_failed(why, out)
+            self._fail(why, out)
+            why = self.software.finish(out)
+            if why != "":
+                self._software_failed(why, out)
+        self._clear_log()
+        self.started = False
+        return out
+
+    def reset(self) -> None:
+        """Discard delayed pictures (seek or stream restart). The next unit must be an IDR."""
+        self._clear_log()
+        self.started = False
+        self.prefix = []
+        backend: Backend | None = self.active
+        if backend is None:
+            return
+        why: str = backend.reset()
+        if why != "":
+            if backend is self.software:
+                raise ValueError(why)
+            backend.close()
+            self.active = None
+            self.fallbacks += 1
+            self.fallback_reason = why
+
+    def close(self) -> None:
+        """Release the codec and the buffers. Frames still held stay valid until released."""
+        if self.closed:
+            return
+        self.closed = True
+        backend: Backend | None = self.active
+        if backend is not None:
+            backend.close()
+        self.active = None
+        self._clear_log()
+        self.pool.close()

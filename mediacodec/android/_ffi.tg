@@ -1,0 +1,118 @@
+"""The part of libmediandk the decoder uses (Android API 28 and later).
+
+C pointers, size_t and ssize_t are declared isize/usize so that ARMv7 builds are correct."""
+
+
+@extern("C", dll="libbinder_ndk.so", name="ABinderProcess_startThreadPool")
+def binder_start() -> None:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaFormat_new() -> isize:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaFormat_delete(format: isize) -> i32:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaFormat_setString(format: isize, name: isize, value: isize) -> None:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaFormat_setInt32(format: isize, name: isize, value: i32) -> None:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaFormat_getInt32(format: isize, name: isize, out: isize) -> u8:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaFormat_getRect(format: isize, name: isize, left: isize, top: isize, right: isize, bottom: isize) -> u8:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_createDecoderByType(mime: isize) -> isize:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_createCodecByName(name: isize) -> isize:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_getName(codec: isize, out: isize) -> i32:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_releaseName(codec: isize, name: isize) -> None:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_configure(codec: isize, format: isize, surface: isize, crypto: isize, flags: u32) -> i32:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_start(codec: isize) -> i32:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_stop(codec: isize) -> i32:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_flush(codec: isize) -> i32:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_delete(codec: isize) -> i32:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_dequeueInputBuffer(codec: isize, timeout_us: i64) -> isize:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_getInputBuffer(codec: isize, index: usize, size: isize) -> isize:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_queueInputBuffer(codec: isize, index: usize, offset: isize, size: usize, time_us: u64, flags: u32) -> i32:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_dequeueOutputBuffer(codec: isize, info: isize, timeout_us: i64) -> isize:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_getOutputBuffer(codec: isize, index: usize, size: isize) -> isize:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_releaseOutputBuffer(codec: isize, index: usize, render: u8) -> i32:
+    pass
+
+
+@extern("C", dll="libmediandk.so")
+def AMediaCodec_getOutputFormat(codec: isize) -> isize:
+    pass

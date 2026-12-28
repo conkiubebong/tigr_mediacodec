@@ -1,0 +1,348 @@
+"""The NDK AMediaCodec backend: ByteBuffer mode, synchronous, no callbacks."""
+
+import mem
+import time
+
+from mediacodec import Backend, Frame, H264Decoder, I420, frame_from_i420, frame_from_nv12
+from mediacodec.android._ffi import binder_start, AMediaFormat_new, AMediaFormat_delete, AMediaFormat_setString, AMediaFormat_setInt32, AMediaFormat_getInt32, AMediaFormat_getRect
+from mediacodec.android._ffi import AMediaCodec_createDecoderByType, AMediaCodec_createCodecByName, AMediaCodec_getName, AMediaCodec_releaseName, AMediaCodec_configure, AMediaCodec_start, AMediaCodec_stop, AMediaCodec_flush, AMediaCodec_delete
+from mediacodec.android._ffi import AMediaCodec_dequeueInputBuffer, AMediaCodec_getInputBuffer, AMediaCodec_queueInputBuffer, AMediaCodec_dequeueOutputBuffer, AMediaCodec_getOutputBuffer, AMediaCodec_releaseOutputBuffer, AMediaCodec_getOutputFormat
+
+_COLOR_I420: int = 19
+_COLOR_NV12: int = 21
+_FLAG_END_OF_STREAM: int = 4
+_TRY_AGAIN: int = -1
+_FORMAT_CHANGED: int = -2
+_BUFFERS_CHANGED: int = -3
+
+
+def _p(address: int) -> isize:
+    return i64(address).wrapping_into(isize)
+
+
+def _a(pointer: isize) -> int:
+    return int(pointer.wrapping_into(i64))
+
+
+def _text(address: int) -> str:
+    s: str = ""
+    i: int = 0
+    while address != 0 and mem.read_u8(address + i) != 0:
+        s += chr(mem.read_u8(address + i))
+        i += 1
+    return s
+
+
+def _set_int(format: int, key: str, value: int) -> None:
+    k: int = mem.cstr(key)
+    AMediaFormat_setInt32(_p(format), _p(k), i32(value))
+    mem.free(k)
+
+
+def _get_int(format: int, key: str, box: int, missing: int) -> int:
+    k: int = mem.cstr(key)
+    found: int = int(AMediaFormat_getInt32(_p(format), _p(k), _p(box)))
+    mem.free(k)
+    if found == 0:
+        return missing
+    return mem.read_i32(box)
+
+
+class MediaCodecBackend(Backend):
+    """`codec_name` picks a specific codec instead of the platform's default for video/avc.
+    `stall_seconds` without any progress counts as a codec failure."""
+    codec_name: str
+    stall_seconds: float
+    codec: int
+    codec_label: str
+    box: int
+    eos: bool
+    # layout of the output buffers
+    known: bool
+    color: int
+    stride: int
+    slice_height: int
+    width: int
+    height: int
+    crop_left: int
+    crop_top: int
+    sps_width: int
+    sps_height: int
+    sps_crop_left: int
+    sps_crop_top: int
+
+    def __init__(self, codec_name: str = "", stall_seconds: float = 3.0) -> None:
+        super().__init__()
+        self.codec_name = codec_name
+        self.stall_seconds = stall_seconds
+        self.codec = 0
+        self.codec_label = ""
+        self.box = 0
+        self.eos = False
+        self.known = False
+        self.color = 0
+        self.stride = 0
+        self.slice_height = 0
+        self.width = 0
+        self.height = 0
+        self.crop_left = 0
+        self.crop_top = 0
+        self.sps_width = 0
+        self.sps_height = 0
+        self.sps_crop_left = 0
+        self.sps_crop_top = 0
+
+    def name(self) -> str:
+        return "mediacodec:" + self.codec_label
+
+    def is_hardware(self) -> bool:
+        """False for Android's own software codecs."""
+        return not (self.codec_label.startswith("OMX.google.") or self.codec_label.startswith("c2.android."))
+
+    def open(self, width: int, height: int, crop_left: int, crop_top: int) -> str:
+        self.sps_width = width
+        self.sps_height = height
+        self.sps_crop_left = crop_left
+        self.sps_crop_top = crop_top
+        self.known = False
+        self.eos = False
+        if self.box == 0:
+            self.box = mem.alloc(64)
+        binder_start()
+        wanted: str = self.codec_name if self.codec_name != "" else "video/avc"
+        text: int = mem.cstr(wanted)
+        if self.codec_name != "":
+            self.codec = _a(AMediaCodec_createCodecByName(_p(text)))
+        else:
+            self.codec = _a(AMediaCodec_createDecoderByType(_p(text)))
+        mem.free(text)
+        if self.codec == 0:
+            return "no decoder could be created for " + wanted
+        self.codec_label = wanted
+        mem.write_u64(self.box, 0)
+        if int(AMediaCodec_getName(_p(self.codec), _p(self.box))) == 0:
+            raw: int = mem.read_u64(self.box)
+            if raw != 0:
+                self.codec_label = _text(raw)
+                AMediaCodec_releaseName(_p(self.codec), _p(raw))
+        format: int = _a(AMediaFormat_new())
+        key: int = mem.cstr("mime")
+        value: int = mem.cstr("video/avc")
+        AMediaFormat_setString(_p(format), _p(key), _p(value))
+        mem.free(key)
+        mem.free(value)
+        _set_int(format, "width", width)
+        _set_int(format, "height", height)
+        _set_int(format, "color-format", _COLOR_NV12)
+        _set_int(format, "max-input-size", max(2097152, width * height * 3 // 2))
+        code: int = int(AMediaCodec_configure(_p(self.codec), _p(format), _p(0), _p(0), u32(0)))
+        AMediaFormat_delete(_p(format))
+        if code != 0:
+            return "AMediaCodec_configure failed: " + str(code)
+        code = int(AMediaCodec_start(_p(self.codec)))
+        if code != 0:
+            return "AMediaCodec_start failed: " + str(code)
+        return ""
+
+    def _read_format(self) -> str:
+        format: int = _a(AMediaCodec_getOutputFormat(_p(self.codec)))
+        if format == 0:
+            return "the codec reports no output format"
+        box: int = self.box
+        self.color = _get_int(format, "color-format", box, _COLOR_NV12)
+        width: int = _get_int(format, "width", box, self.sps_width)
+        height: int = _get_int(format, "height", box, self.sps_height)
+        self.stride = _get_int(format, "stride", box, width)
+        self.slice_height = _get_int(format, "slice-height", box, height)
+        if self.slice_height < height and height - self.slice_height > 16:
+            self.slice_height = height
+        key: int = mem.cstr("crop")
+        rect: bool = int(AMediaFormat_getRect(_p(format), _p(key), _p(box), _p(box + 4), _p(box + 8), _p(box + 12))) != 0
+        mem.free(key)
+        left: int = -1
+        top: int = 0
+        right: int = 0
+        bottom: int = 0
+        if rect:
+            left = mem.read_i32(box)
+            top = mem.read_i32(box + 4)
+            right = mem.read_i32(box + 8)
+            bottom = mem.read_i32(box + 12)
+        else:
+            left = _get_int(format, "crop-left", box, -1)
+            top = _get_int(format, "crop-top", box, 0)
+            right = _get_int(format, "crop-right", box, -1)
+            bottom = _get_int(format, "crop-bottom", box, -1)
+        AMediaFormat_delete(_p(format))
+        if left >= 0 and right >= left and bottom >= top:
+            self.crop_left = left
+            self.crop_top = top
+            self.width = right - left + 1
+            self.height = bottom - top + 1
+        elif width > self.sps_width or height > self.sps_height:
+            # no crop reported for a coded-size picture: the stream's crop applies
+            self.crop_left = self.sps_crop_left
+            self.crop_top = self.sps_crop_top
+            self.width = self.sps_width
+            self.height = self.sps_height
+        else:
+            self.crop_left = 0
+            self.crop_top = 0
+            self.width = width
+            self.height = height
+        if self.color != _COLOR_NV12 and self.color != _COLOR_I420:
+            return "unsupported codec color format " + str(self.color)
+        if self.width <= 0 or self.height <= 0 or self.stride < self.crop_left + self.width or self.slice_height < self.crop_top + self.height:
+            return "inconsistent codec output format"
+        self.known = True
+        return ""
+
+    def _picture(self, data: int, size: int, pts: int, out: list[Frame]) -> str:
+        stride: int = self.stride
+        luma: int = stride * self.slice_height
+        cw: int = (self.width + 1) // 2
+        ch: int = (self.height + 1) // 2
+        y: int = data + self.crop_top * stride + self.crop_left
+        row: int = self.crop_top // 2
+        column: int = self.crop_left // 2
+        if self.color == _COLOR_NV12:
+            offset: int = luma + row * stride + column * 2
+            if offset + (ch - 1) * stride + cw * 2 > size:
+                return "codec output buffer is smaller than its format says"
+            out.append(frame_from_nv12(self.pool, self.width, self.height, self.format, pts,
+                                       y, stride, data + offset, stride))
+            return ""
+        half: int = (stride + 1) // 2
+        plane: int = half * ((self.slice_height + 1) // 2)
+        offset2: int = luma + row * half + column
+        if offset2 + plane + (ch - 1) * half + cw > size:
+            return "codec output buffer is smaller than its format says"
+        out.append(frame_from_i420(self.pool, self.width, self.height, self.format, pts,
+                                   y, stride, data + offset2, data + offset2 + plane, half))
+        return ""
+
+    def _event(self, timeout_us: int, out: list[Frame]) -> list[str]:
+        """One output event: [] when nothing was ready, [""] on progress, [reason] on failure."""
+        info: int = self.box + 32
+        index: int = _a(AMediaCodec_dequeueOutputBuffer(_p(self.codec), _p(info), i64(timeout_us)))
+        if index == _TRY_AGAIN:
+            return []
+        if index == _BUFFERS_CHANGED:
+            return [""]
+        if index == _FORMAT_CHANGED:
+            return [self._read_format()]
+        if index < 0:
+            return ["AMediaCodec_dequeueOutputBuffer failed: " + str(index)]
+        offset: int = mem.read_i32(info)
+        size: int = mem.read_i32(info + 4)
+        pts: int = mem.read_i64(info + 8)
+        flags: int = mem.read_u32(info + 16)
+        why: str = ""
+        if size > 0:
+            box: int = self.box + 16
+            buffer: int = _a(AMediaCodec_getOutputBuffer(_p(self.codec), usize(index), _p(box)))
+            if not self.known:
+                why = self._read_format()
+            if why == "":
+                if buffer == 0:
+                    why = "the codec returned no output buffer"
+                else:
+                    why = self._picture(buffer + offset, size, pts, out)
+        code: int = int(AMediaCodec_releaseOutputBuffer(_p(self.codec), usize(index), u8(0)))
+        if code != 0 and why == "":
+            why = "AMediaCodec_releaseOutputBuffer failed: " + str(code)
+        if flags & _FLAG_END_OF_STREAM != 0:
+            self.eos = True
+        return [why]
+
+    def _queue(self, data: list[int], pts: int, flags: int, out: list[Frame]) -> str:
+        """Wait for an input buffer, taking output meanwhile, and queue one unit."""
+        since: float = time.perf_counter()
+        while True:
+            index: int = _a(AMediaCodec_dequeueInputBuffer(_p(self.codec), i64(0)))
+            if index >= 0:
+                box: int = self.box + 24
+                into: int = _a(AMediaCodec_getInputBuffer(_p(self.codec), usize(index), _p(box)))
+                count: int = len(data)
+                if into == 0 or count > mem.read_u32(box):
+                    return "the access unit does not fit a codec input buffer"
+                at: int = 0
+                while at + 4 <= count:
+                    mem.write_u32(into + at, data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24))
+                    at += 4
+                while at < count:
+                    mem.write_u8(into + at, data[at])
+                    at += 1
+                code: int = int(AMediaCodec_queueInputBuffer(_p(self.codec), usize(index), _p(0), usize(count), u64(pts), u32(flags)))
+                if code != 0:
+                    return "AMediaCodec_queueInputBuffer failed: " + str(code)
+                return ""
+            if index != _TRY_AGAIN:
+                return "AMediaCodec_dequeueInputBuffer failed: " + str(index)
+            event: list[str] = self._event(2000, out)
+            if len(event) > 0:
+                if event[0] != "":
+                    return event[0]
+                since = time.perf_counter()
+            elif time.perf_counter() - since > self.stall_seconds:
+                return "the codec stalled"
+
+    def _drain(self, out: list[Frame]) -> str:
+        while True:
+            event: list[str] = self._event(0, out)
+            if len(event) == 0:
+                return ""
+            if event[0] != "":
+                return event[0]
+
+    def push(self, data: list[int], pts: int, out: list[Frame]) -> str:
+        if self.codec == 0:
+            return "the codec is not open"
+        if pts < 0:
+            return "MediaCodec needs presentation times of 0 or more"
+        why: str = self._queue(data, pts, 0, out)
+        if why != "":
+            return why
+        return self._drain(out)
+
+    def finish(self, out: list[Frame]) -> str:
+        if self.codec == 0:
+            return "the codec is not open"
+        empty: list[int] = []
+        why: str = self._queue(empty, 0, _FLAG_END_OF_STREAM, out)
+        since: float = time.perf_counter()
+        while why == "" and not self.eos:
+            event: list[str] = self._event(5000, out)
+            if len(event) > 0:
+                why = event[0]
+                since = time.perf_counter()
+            elif time.perf_counter() - since > self.stall_seconds:
+                why = "the codec stalled at end of stream"
+        if why != "":
+            return why
+        # a codec that reached the end of a stream takes input again only after a flush
+        return self.reset()
+
+    def reset(self) -> str:
+        self.eos = False
+        if self.codec == 0:
+            return ""
+        code: int = int(AMediaCodec_flush(_p(self.codec)))
+        if code != 0:
+            return "AMediaCodec_flush failed: " + str(code)
+        return ""
+
+    def close(self) -> None:
+        if self.codec != 0:
+            AMediaCodec_stop(_p(self.codec))
+            AMediaCodec_delete(_p(self.codec))
+            self.codec = 0
+        if self.box != 0:
+            mem.free(self.box)
+            self.box = 0
+
+
+def open_h264_decoder(format: int = I420, codec_name: str = "",
+                      replay_limit: int = 67108864) -> H264Decoder:
+    """A decoder that uses MediaCodec and falls back to software."""
+    return H264Decoder(MediaCodecBackend(codec_name), format, replay_limit)

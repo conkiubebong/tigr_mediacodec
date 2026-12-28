@@ -1,0 +1,417 @@
+"""Host tests of the portable parts. Run from the repository root:
+
+    daomai run --path . tests/test_portable.tg -- tests/data
+
+The clip is 66x50 (cropped), 24 pictures with B pictures and an IDR every 8; clip.yuv is
+FFmpeg's decoding of it."""
+
+import fs
+import mem
+import sys
+
+from mediacodec import Backend, Frame, FramePool, H264Decoder, I420, NV12, SoftwareBackend
+from mediacodec import frame_from_i420, frame_from_nv12, parse_avcc, split_access_units
+from mediacodec._bitstream import length_prefixed_to_annexb, nal_spans
+from mediacodec._convert import copy_plane, merge_uv, split_uv
+
+_WIDTH: int = 66
+_HEIGHT: int = 50
+_PICTURE: int = 4950
+
+
+class Tally:
+    checks: int
+    failures: int
+
+    def __init__(self) -> None:
+        self.checks = 0
+        self.failures = 0
+
+    def check(self, ok: bool, what: str) -> None:
+        self.checks += 1
+        if not ok:
+            self.failures += 1
+            print("FAIL " + what)
+
+
+class FakeHardware(Backend):
+    """Software decoding behind scripted failures and an output delay, like a codec."""
+    inner: SoftwareBackend
+    held: list[Frame]
+    hold: int
+    fail_open: str
+    fail_at: int
+    fail_after_output: bool
+    fail_finish: bool
+    fail_reset: bool
+    pushes: int
+    closes: int
+
+    def __init__(self, hold: int = 0, fail_at: int = 0) -> None:
+        super().__init__()
+        self.inner = SoftwareBackend()
+        self.held = []
+        self.hold = hold
+        self.fail_open = ""
+        self.fail_at = fail_at
+        self.fail_after_output = False
+        self.fail_finish = False
+        self.fail_reset = False
+        self.pushes = 0
+        self.closes = 0
+
+    def name(self) -> str:
+        return "fake"
+
+    def is_hardware(self) -> bool:
+        return True
+
+    def open(self, width: int, height: int, crop_left: int, crop_top: int) -> str:
+        if self.fail_open != "":
+            return self.fail_open
+        self.inner.bind(self.pool, self.format)
+        return self.inner.open(width, height, crop_left, crop_top)
+
+    def _release_held(self, keep: int, out: list[Frame]) -> None:
+        while len(self.held) > keep:
+            out.append(self.held.pop(0))
+
+    def push(self, data: list[int], pts: int, out: list[Frame]) -> str:
+        self.pushes += 1
+        fail: bool = self.pushes == self.fail_at
+        if fail and not self.fail_after_output:
+            return "injected error"
+        why: str = self.inner.push(data, pts, self.held)
+        self._release_held(self.hold, out)
+        if fail:
+            return "injected error after output"
+        return why
+
+    def finish(self, out: list[Frame]) -> str:
+        if self.fail_finish:
+            return "injected finish error"
+        why: str = self.inner.finish(self.held)
+        self._release_held(0, out)
+        return why
+
+    def reset(self) -> str:
+        if self.fail_reset:
+            return "injected reset error"
+        return self.inner.reset()
+
+    def close(self) -> None:
+        self.closes += 1
+        for frame in self.held:
+            frame.release()
+        self.held = []
+        self.inner.close()
+
+
+class Result:
+    pixels: list[int]
+    times: list[int]
+
+    def __init__(self) -> None:
+        self.pixels = []
+        self.times = []
+
+    def take(self, frames: list[Frame]) -> None:
+        for frame in frames:
+            self.pixels.extend(frame.bytes())
+            self.times.append(frame.pts)
+            frame.release()
+
+
+def units_of(data: list[int]) -> list[list[int]]:
+    starts: list[int] = split_access_units(data)
+    units: list[list[int]] = []
+    for i in range(len(starts) - 1):
+        units.append(data[starts[i]:starts[i + 1]])
+    return units
+
+
+def display_times(t: Tally, data: list[int]) -> list[int]:
+    """Feed times 1000 + unit index; the pictures must come out in this order."""
+    decoder: H264Decoder = H264Decoder()
+    result: Result = Result()
+    units: list[list[int]] = units_of(data)
+    for i in range(len(units)):
+        result.take(decoder.decode(units[i], 1000 + i))
+    result.take(decoder.flush())
+    decoder.close()
+    t.check(len(result.times) == len(units), "every picture has a time")
+    return result.times
+
+
+def run(decoder: H264Decoder, units: list[list[int]]) -> Result:
+    result: Result = Result()
+    for i in range(len(units)):
+        result.take(decoder.decode(units[i], 1000 + i))
+    result.take(decoder.flush())
+    return result
+
+
+def same(t: Tally, got: Result, yuv: list[int], order: list[int], what: str) -> None:
+    t.check(got.times == order, what + ": presentation times")
+    t.check(got.pixels == yuv, what + ": pixels")
+
+
+def test_parsing(t: Tally, data: list[int]) -> None:
+    units: list[list[int]] = units_of(data)
+    t.check(len(units) == 24, "24 access units")
+    joined: list[int] = []
+    for unit in units:
+        joined.extend(unit)
+    t.check(joined == data, "units cover the stream")
+    t.check(nal_spans([0, 0, 1, 9, 16, 0, 0, 0, 1, 65, 128, 0, 0]) == [3, 5, 9, 11], "start codes and trailing zeros")
+    t.check(nal_spans([1, 2, 3]) == [], "no start code")
+    # an avcC record with one SPS and one PPS
+    record: list[int] = [1, 66, 0, 30, 255, 225, 0, 2, 103, 9, 1, 0, 3, 104, 8, 7]
+    config = parse_avcc(record)
+    t.check(config.length_size == 4, "avcC length size")
+    t.check(config.parameter_sets == [0, 0, 0, 1, 103, 9, 0, 0, 0, 1, 104, 8, 7], "avcC parameter sets")
+    sample: list[int] = [0, 2, 101, 5, 0, 1, 6]
+    t.check(length_prefixed_to_annexb(sample, 2) == [0, 0, 0, 1, 101, 5, 0, 0, 0, 1, 6], "AVCC to Annex B")
+    bad: int = 0
+    try:
+        length_prefixed_to_annexb([0, 9, 1], 2)
+    except ValueError:
+        bad += 1
+    try:
+        parse_avcc([1, 2, 3])
+    except ValueError:
+        bad += 1
+    t.check(bad == 2, "truncated input raises")
+
+
+def read_block(address: int, count: int) -> list[int]:
+    out: list[int] = []
+    for i in range(count):
+        out.append(mem.read_u8(address + i))
+    return out
+
+
+def test_conversion(t: Tally) -> None:
+    for width in [1, 2, 3, 7, 8, 9, 15, 16, 17, 33, 100, 961]:
+        rows: int = 3
+        stride: int = width * 2 + 5
+        source: int = mem.alloc(stride * rows)
+        u: list[int] = []
+        v: list[int] = []
+        for y in range(rows):
+            for x in range(width):
+                a: int = (x * 7 + y * 31) & 255
+                b: int = (x * 13 + y * 5 + 128) & 255
+                mem.write_u8(source + y * stride + x * 2, a)
+                mem.write_u8(source + y * stride + x * 2 + 1, b)
+                u.append(a)
+                v.append(b)
+        planes: int = mem.alloc(width * rows * 2 + 1)
+        mem.write_u8(planes + width * rows * 2, 77)
+        split_uv(planes, planes + width * rows, width, source, stride, width, rows)
+        t.check(read_block(planes, width * rows) == u, "split U, width " + str(width))
+        t.check(read_block(planes + width * rows, width * rows) == v, "split V, width " + str(width))
+        t.check(mem.read_u8(planes + width * rows * 2) == 77, "split stays in bounds")
+        merged: int = mem.alloc(width * 2 * rows + 1)
+        mem.write_u8(merged + width * 2 * rows, 77)
+        merge_uv(merged, width * 2, planes, planes + width * rows, width, width, rows)
+        ok: bool = True
+        for y in range(rows):
+            ok = ok and read_block(merged + y * width * 2, width * 2) == read_block(source + y * stride, width * 2)
+        t.check(ok, "merge, width " + str(width))
+        t.check(mem.read_u8(merged + width * 2 * rows) == 77, "merge stays in bounds")
+        mem.free(source)
+        mem.free(planes)
+        mem.free(merged)
+    # odd picture sizes: 5x3 luma has 3x2 chroma
+    pool: FramePool = FramePool()
+    y_plane: int = mem.alloc(8 * 3)
+    uv_plane: int = mem.alloc(8 * 2)
+    for i in range(24):
+        mem.write_u8(y_plane + i, i)
+    for i in range(16):
+        mem.write_u8(uv_plane + i, 100 + i)
+    luma: list[int] = [0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 16, 17, 18, 19, 20]
+    a420: Frame = frame_from_nv12(pool, 5, 3, I420, 7, y_plane, 8, uv_plane, 8)
+    t.check(a420.size == 27 and a420.bytes() == luma + [100, 102, 104, 108, 110, 112, 101, 103, 105, 109, 111, 113], "odd NV12 to I420")
+    n: Frame = frame_from_nv12(pool, 5, 3, NV12, 8, y_plane, 8, uv_plane, 8)
+    t.check(n.bytes() == luma + [100, 101, 102, 103, 104, 105, 108, 109, 110, 111, 112, 113], "odd NV12 to NV12")
+    m: Frame = frame_from_i420(pool, 5, 3, NV12, 9, y_plane, 8, a420.u_address(), a420.v_address(), 3)
+    t.check(m.bytes() == n.bytes(), "odd I420 to NV12")
+    c: Frame = frame_from_i420(pool, 5, 3, I420, 9, y_plane, 8, a420.u_address(), a420.v_address(), 3)
+    t.check(c.bytes() == a420.bytes(), "odd I420 to I420")
+    address: int = c.address
+    c.release()
+    c.release()
+    again: Frame = Frame(pool, 5, 3, I420, 1)
+    t.check(again.address == address, "the pool reuses a released buffer")
+    again.release()
+    a420.release()
+    pool.close()
+    n.release()
+    m.release()
+    whole: int = mem.alloc(12)
+    for i in range(12):
+        mem.write_u8(whole + i, i)
+    out: int = mem.alloc(6)
+    copy_plane(out, 3, whole + 1, 4, 3, 2)
+    t.check(read_block(out, 6) == [1, 2, 3, 5, 6, 7], "strided copy")
+
+
+def test_decoding(t: Tally, data: list[int], yuv: list[int]) -> None:
+    units: list[list[int]] = units_of(data)
+    order: list[int] = display_times(t, data)
+    t.check(order != sorted(order), "the clip reorders pictures")
+
+    decoder: H264Decoder = H264Decoder()
+    t.check(decoder.backend_name() == "none", "no backend before the first IDR")
+    same(t, run(decoder, units), yuv, order, "software only")
+    t.check(decoder.backend_name() == "software:tigr_dmiv" and not decoder.is_hardware(), "software name")
+    same(t, run(decoder, units), yuv, order, "software again after flush")
+    decoder.close()
+    decoder.close()
+
+    fake: FakeHardware = FakeHardware(3)
+    decoder = H264Decoder(fake)
+    same(t, run(decoder, units), yuv, order, "working hardware")
+    t.check(decoder.backend_name() == "fake" and decoder.is_hardware() and decoder.fallbacks == 0, "stays on hardware")
+    same(t, run(decoder, units), yuv, order, "hardware again after flush")
+    decoder.close()
+    t.check(fake.closes == 1, "hardware closed once")
+
+    fake = FakeHardware()
+    fake.fail_open = "AMediaCodec_start failed: 1100"
+    decoder = H264Decoder(fake)
+    same(t, run(decoder, units), yuv, order, "open failure")
+    t.check(decoder.fallbacks == 1 and decoder.fallback_reason == "AMediaCodec_start failed: 1100", "open reason")
+    t.check(fake.pushes == 0 and fake.closes == 1 and not decoder.is_hardware(), "failed codec released")
+    decoder.close()
+
+    for hold in [0, 2, 5, 12]:
+        for after in [False, True]:
+            for at in range(1, 25):
+                fake = FakeHardware(hold, at)
+                fake.fail_after_output = after
+                decoder = H264Decoder(fake)
+                got: Result = run(decoder, units)
+                label: str = "failure at unit " + str(at) + ", delay " + str(hold) + ", after output " + str(after)
+                same(t, got, yuv, order, label)
+                t.check(decoder.fallbacks == 1 and decoder.gaps == 0 and fake.closes == 1, label + ": state")
+                decoder.close()
+        fake = FakeHardware(hold)
+        fake.fail_finish = True
+        decoder = H264Decoder(fake)
+        same(t, run(decoder, units), yuv, order, "failure at end of stream, delay " + str(hold))
+        t.check(decoder.fallbacks == 1, "finish failure counted")
+        decoder.close()
+
+    # a group too large to keep: pictures are lost up to the next IDR
+    fake = FakeHardware(0, 11)
+    decoder = H264Decoder(fake, I420, 1)
+    got2: Result = run(decoder, units)
+    t.check(decoder.gaps == 1 and decoder.fallbacks == 1, "gap counted")
+    t.check(decoder.dropped == 5, "units up to the next IDR are dropped: " + str(decoder.dropped))
+    t.check(len(got2.times) < 24 and len(got2.times) >= 16, "decoding resumes")
+    t.check(got2.pixels[len(got2.pixels) - 8 * _PICTURE:] == yuv[16 * _PICTURE:], "pictures after the IDR")
+    decoder.close()
+
+    fake = FakeHardware(2)
+    fake.fail_reset = True
+    decoder = H264Decoder(fake)
+    for i in range(5):
+        for frame in decoder.decode(units[i], i):
+            frame.release()
+    decoder.reset()
+    t.check(decoder.fallbacks == 1 and decoder.backend_name() == "none", "reset failure drops the codec")
+    same(t, run(decoder, units), yuv, order, "software after a failed reset")
+    decoder.close()
+
+    decoder = H264Decoder()
+    t.check(len(decoder.decode(units[1], 0)) == 0 and decoder.dropped == 1, "a stream starts at an IDR")
+    same(t, run(decoder, units), yuv, order, "after a dropped unit")
+    decoder.close()
+
+    fake = FakeHardware(20)
+    decoder = H264Decoder(fake)
+    decoder.decode(units[0], 5)
+    refused: bool = False
+    try:
+        decoder.decode(units[1], 5)
+    except ValueError:
+        refused = True
+    t.check(refused, "a time in flight is refused")
+    decoder.close()
+    refused = False
+    try:
+        decoder.decode(units[0], 6)
+    except ValueError:
+        refused = True
+    t.check(refused, "a closed decoder refuses")
+
+    # damaged data: an error, then recovery at the next IDR
+    decoder = H264Decoder()
+    decoder.decode(units[0], 0)
+    refused = False
+    try:
+        for i in range(2, 8):
+            for frame in decoder.decode(units[i], i):
+                frame.release()
+    except ValueError:
+        refused = True
+    t.check(refused, "a missing reference raises")
+    recovered: Result = Result()
+    for i in range(8, 24):
+        recovered.take(decoder.decode(units[i], 1000 + i))
+    recovered.take(decoder.flush())
+    t.check(recovered.pixels[len(recovered.pixels) - 16 * _PICTURE:] == yuv[8 * _PICTURE:], "recovery at the next IDR")
+    decoder.close()
+
+    # the same stream as AVCC, parameter sets out of band
+    sets: list[int] = []
+    samples: list[list[int]] = []
+    for unit in units:
+        sample: list[int] = []
+        spans: list[int] = nal_spans(unit)
+        for i in range(len(spans) // 2):
+            nal: list[int] = unit[spans[i * 2]:spans[i * 2 + 1]]
+            if (nal[0] & 31) == 7 or (nal[0] & 31) == 8:
+                if len(samples) == 0:
+                    sets.extend([0, 0, 0, 1] + nal)
+            else:
+                size: int = len(nal)
+                sample.extend([0, 0, size >> 8, size & 255] + nal)
+        samples.append(sample)
+    decoder = H264Decoder()
+    decoder.configure_avc(4, sets)
+    same(t, run(decoder, samples), yuv, order, "AVCC")
+    decoder.close()
+    fake = FakeHardware(2, 13)
+    decoder = H264Decoder(fake, NV12)
+    decoder.configure_avc(4, sets)
+    nv12: Result = run(decoder, samples)
+    t.check(nv12.times == order and len(nv12.pixels) == len(yuv), "NV12 AVCC fallback")
+    want: list[int] = []
+    for p in range(24):
+        base: int = p * _PICTURE
+        want.extend(yuv[base:base + _WIDTH * _HEIGHT])
+        for i in range(33 * 25):
+            want.append(yuv[base + _WIDTH * _HEIGHT + i])
+            want.append(yuv[base + _WIDTH * _HEIGHT + 33 * 25 + i])
+    t.check(nv12.pixels == want, "NV12 pixels")
+    decoder.close()
+
+
+def main() -> None:
+    folder: str = sys.argv[len(sys.argv) - 1]
+    data: list[int] = fs.read_bytes(folder + "/clip.h264")
+    yuv: list[int] = fs.read_bytes(folder + "/clip.yuv")
+    t: Tally = Tally()
+    test_parsing(t, data)
+    test_conversion(t)
+    test_decoding(t, data, yuv)
+    print(str(t.checks) + " checks, " + str(t.failures) + " failures")
+    if t.failures > 0:
+        sys.exit(1)
+
+
+main()

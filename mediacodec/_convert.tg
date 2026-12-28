@@ -1,0 +1,64 @@
+"""Plane copies and chroma (de)interleaving between raw memory blocks."""
+
+import mem
+
+# 0x8080808080808080 as a signed 64-bit value
+_HIGH_BITS: int = -9187201950435737472
+
+
+def copy_plane(dst: int, dst_stride: int, src: int, src_stride: int, width: int, rows: int) -> None:
+    if width <= 0 or rows <= 0:
+        return
+    if dst_stride == width and src_stride == width:
+        mem.copy(dst, src, width * rows)
+        return
+    for y in range(rows):
+        mem.copy(dst + y * dst_stride, src + y * src_stride, width)
+
+
+def split_uv(dst_u: int, dst_v: int, dst_stride: int, src: int, src_stride: int, width: int,
+             rows: int) -> None:
+    """Interleaved UVUV... rows of `width` pairs into two planes."""
+    if width <= 0 or rows <= 0:
+        return
+    scratch: int = mem.alloc(width * 2)
+    for y in range(rows):
+        # the kernel writes the second bytes (V) at scratch[0:width] and the first bytes
+        # (U) with their top bit flipped at scratch[width:2 * width]
+        mem.split_i16_i8_span(src + y * src_stride, scratch, width)
+        mem.copy(dst_v + y * dst_stride, scratch, width)
+        u: int = dst_u + y * dst_stride
+        flipped: int = scratch + width
+        x: int = 0
+        while x + 8 <= width:
+            mem.write_u64(u + x, mem.read_u64(flipped + x) ^ _HIGH_BITS)
+            x += 8
+        while x < width:
+            mem.write_u8(u + x, mem.read_u8(flipped + x) ^ 128)
+            x += 1
+    mem.free(scratch)
+
+
+def _pairs(u: int, v: int) -> int:
+    """Two bytes of U and two of V (low 16 bits of each) as the four bytes U V U V."""
+    return (u & 255) | ((v & 255) << 8) | ((u & 0xFF00) << 8) | ((v & 0xFF00) << 16)
+
+
+def merge_uv(dst: int, dst_stride: int, src_u: int, src_v: int, src_stride: int, width: int,
+             rows: int) -> None:
+    """Two chroma planes into interleaved UVUV... rows of `width` pairs."""
+    for y in range(rows):
+        u: int = src_u + y * src_stride
+        v: int = src_v + y * src_stride
+        d: int = dst + y * dst_stride
+        x: int = 0
+        while x + 4 <= width:
+            a: int = mem.read_u32(u + x)
+            b: int = mem.read_u32(v + x)
+            mem.write_u32(d + x * 2, _pairs(a & 0xFFFF, b & 0xFFFF))
+            mem.write_u32(d + x * 2 + 4, _pairs(a >> 16, b >> 16))
+            x += 4
+        while x < width:
+            mem.write_u8(d + x * 2, mem.read_u8(u + x))
+            mem.write_u8(d + x * 2 + 1, mem.read_u8(v + x))
+            x += 1

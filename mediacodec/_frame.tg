@@ -1,0 +1,126 @@
+"""Decoded frames: tight I420 or NV12 pictures in owned memory, recycled through a pool."""
+
+import mem
+from ._convert import copy_plane, split_uv, merge_uv
+
+I420: int = 0
+NV12: int = 1
+
+
+class FramePool:
+    free: list[int]
+    size: int
+    closed: bool
+
+    def __init__(self) -> None:
+        self.free = []
+        self.size = 0
+        self.closed = False
+
+    def take(self, size: int) -> int:
+        if size != self.size:
+            self._drop()
+            self.size = size
+        if len(self.free) > 0:
+            return self.free.pop()
+        return mem.alloc(size)
+
+    def give(self, address: int, size: int) -> None:
+        if not self.closed and size == self.size and len(self.free) < 24:
+            self.free.append(address)
+        else:
+            mem.free(address)
+
+    def _drop(self) -> None:
+        for address in self.free:
+            mem.free(address)
+        self.free = []
+
+    def close(self) -> None:
+        self.closed = True
+        self._drop()
+
+
+class Frame:
+    """One picture. The planes are tight (no padding): Y has `width` bytes per row; chroma
+    has (width + 1) // 2 samples per row and (height + 1) // 2 rows, as two planes (I420)
+    or interleaved (NV12). Call release() when done."""
+    pts: int
+    width: int
+    height: int
+    format: int
+    address: int
+    size: int
+    pool: FramePool
+
+    def __init__(self, pool: FramePool, width: int, height: int, format: int, pts: int) -> None:
+        self.pool = pool
+        self.width = width
+        self.height = height
+        self.format = format
+        self.pts = pts
+        self.size = width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)
+        self.address = pool.take(self.size)
+
+    def chroma_width(self) -> int:
+        return (self.width + 1) // 2
+
+    def chroma_height(self) -> int:
+        return (self.height + 1) // 2
+
+    def y_address(self) -> int:
+        return self.address
+
+    def u_address(self) -> int:
+        """The U plane (I420) or the interleaved UV plane (NV12)."""
+        return self.address + self.width * self.height
+
+    def v_address(self) -> int:
+        if self.format == NV12:
+            raise ValueError("an NV12 frame has no separate V plane")
+        return self.u_address() + self.chroma_width() * self.chroma_height()
+
+    def chroma_stride(self) -> int:
+        return self.chroma_width() * (2 if self.format == NV12 else 1)
+
+    def bytes(self) -> list[int]:
+        """A copy of the pixels as a list, for tests and small tools (slow)."""
+        if self.address == 0:
+            raise ValueError("frame was released")
+        out: list[int] = []
+        out.resize(self.size)
+        for i in range(self.size):
+            out[i] = mem.read_u8(self.address + i)
+        return out
+
+    def release(self) -> None:
+        if self.address != 0:
+            self.pool.give(self.address, self.size)
+            self.address = 0
+
+
+def frame_from_nv12(pool: FramePool, width: int, height: int, format: int, pts: int,
+                    y: int, y_stride: int, uv: int, uv_stride: int) -> Frame:
+    frame: Frame = Frame(pool, width, height, format, pts)
+    copy_plane(frame.address, width, y, y_stride, width, height)
+    cw: int = frame.chroma_width()
+    ch: int = frame.chroma_height()
+    if format == NV12:
+        copy_plane(frame.u_address(), cw * 2, uv, uv_stride, cw * 2, ch)
+    else:
+        split_uv(frame.u_address(), frame.v_address(), cw, uv, uv_stride, cw, ch)
+    return frame
+
+
+def frame_from_i420(pool: FramePool, width: int, height: int, format: int, pts: int,
+                    y: int, y_stride: int, u: int, v: int, chroma_stride: int) -> Frame:
+    frame: Frame = Frame(pool, width, height, format, pts)
+    copy_plane(frame.address, width, y, y_stride, width, height)
+    cw: int = frame.chroma_width()
+    ch: int = frame.chroma_height()
+    if format == NV12:
+        merge_uv(frame.u_address(), cw * 2, u, v, chroma_stride, cw, ch)
+    else:
+        copy_plane(frame.u_address(), cw, u, chroma_stride, cw, ch)
+        copy_plane(frame.v_address(), cw, v, chroma_stride, cw, ch)
+    return frame

@@ -1,0 +1,165 @@
+"""Annex B and length-prefixed (AVCC) H.264 access units: splitting, classification, conversion."""
+
+from dmiv._vendor.h264.bitstream.reader import BitReader, br_load_bytes
+from dmiv._vendor.h264.bitstream.parameters import parse_sps_with_poc
+from dmiv._vendor.h264.decode.state import Sps
+
+
+def nal_spans(data: list[int]) -> list[int]:
+    """Flat pairs [start0, end0, start1, end1, ...] of the NAL units of an Annex B buffer.
+    `start` is the NAL header byte; `end` excludes the zero bytes before the next start code."""
+    spans: list[int] = []
+    n: int = len(data)
+    zeros: int = 0
+    start: int = -1
+    at: int = 0
+    while at < n:
+        v: int = data[at]
+        if v == 0:
+            zeros += 1
+        else:
+            if v == 1 and zeros >= 2:
+                if start >= 0 and at - zeros > start:
+                    spans.append(start)
+                    spans.append(at - zeros)
+                start = at + 1
+            zeros = 0
+        at += 1
+    if start >= 0 and n - zeros > start:
+        spans.append(start)
+        spans.append(n - zeros)
+    return spans
+
+
+def head_spans(data: list[int]) -> list[int]:
+    """Like nal_spans, but stops at the first coded slice, whose end is len(data): what
+    precedes it is all that classifying an access unit needs."""
+    spans: list[int] = []
+    n: int = len(data)
+    zeros: int = 0
+    start: int = -1
+    at: int = 0
+    while at < n:
+        v: int = data[at]
+        if v == 0:
+            zeros += 1
+        else:
+            if v == 1 and zeros >= 2 and at + 1 < n:
+                if start >= 0 and at - zeros > start:
+                    spans.append(start)
+                    spans.append(at - zeros)
+                start = at + 1
+                kind: int = data[start] & 31
+                if kind >= 1 and kind <= 5:
+                    spans.append(start)
+                    spans.append(n)
+                    return spans
+            zeros = 0
+        at += 1
+    if start >= 0 and n - zeros > start:
+        spans.append(start)
+        spans.append(n - zeros)
+    return spans
+
+
+def split_access_units(data: list[int]) -> list[int]:
+    """Start offset of every access unit of an Annex B stream, then len(data). AUD, SPS, PPS
+    and SEI go with the first slice that follows them. A slice with first_mb_in_slice 0
+    starts a picture."""
+    spans: list[int] = nal_spans(data)
+    units: list[int] = []
+    pending: int = -1
+    for i in range(len(spans) // 2):
+        s: int = spans[i * 2]
+        begin: int = s - 3
+        if begin > 0 and data[begin - 1] == 0:
+            begin -= 1
+        kind: int = data[s] & 31
+        if kind == 1 or kind == 5:
+            if s + 1 < spans[i * 2 + 1] and (data[s + 1] & 128) != 0:
+                units.append(pending if pending >= 0 else begin)
+            pending = -1
+        elif kind >= 6 and kind <= 9:
+            if pending < 0:
+                pending = begin
+    units.append(len(data))
+    return units
+
+
+class AvcConfig:
+    """The decoder configuration of an AVCC stream: NAL length width and the parameter sets
+    as Annex B."""
+    length_size: int
+    parameter_sets: list[int]
+
+    def __init__(self, length_size: int, parameter_sets: list[int]) -> None:
+        self.length_size = length_size
+        self.parameter_sets = parameter_sets
+
+
+def _append_nal(data: list[int], start: int, size: int, out: list[int]) -> None:
+    at: int = len(out)
+    out.resize(at + 4 + size)
+    out[at + 3] = 1
+    out.copy_from(data, start, at + 4, size)
+
+
+def parse_avcc(record: list[int]) -> AvcConfig:
+    """Parse an AVCDecoderConfigurationRecord (the body of an avcC box)."""
+    n: int = len(record)
+    if n < 7 or record[0] != 1:
+        raise ValueError("invalid AVC decoder configuration record")
+    out: list[int] = []
+    at: int = 5
+    group: int = 0
+    while group < 2:
+        if at >= n:
+            raise ValueError("truncated AVC decoder configuration record")
+        count: int = record[at] & 31 if group == 0 else record[at]
+        at += 1
+        for _ in range(count):
+            if n - at < 2:
+                raise ValueError("truncated AVC parameter set length")
+            size: int = (record[at] << 8) | record[at + 1]
+            at += 2
+            if size == 0 or size > n - at:
+                raise ValueError("invalid AVC parameter set length")
+            _append_nal(record, at, size, out)
+            at += size
+        group += 1
+    return AvcConfig((record[4] & 3) + 1, out)
+
+
+def length_prefixed_to_annexb(data: list[int], length_size: int) -> list[int]:
+    """Replace each NAL length prefix of one access unit with a start code."""
+    out: list[int] = []
+    n: int = len(data)
+    at: int = 0
+    while at < n:
+        if n - at < length_size:
+            raise ValueError("truncated AVC NAL length")
+        size: int = 0
+        for i in range(length_size):
+            size = (size << 8) | data[at + i]
+        at += length_size
+        if size == 0 or size > n - at:
+            raise ValueError("AVC NAL length exceeds its access unit or is zero")
+        _append_nal(data, at, size, out)
+        at += size
+    return out
+
+
+def sps_geometry(data: list[int], start: int, end: int) -> list[int]:
+    """[width, height, crop_left, crop_top] of the SPS at data[start:end], [] if malformed."""
+    br: BitReader = BitReader()
+    br_load_bytes(br, data, start + 1, end)
+    sps: Sps = Sps()
+    poc: list[int] = []
+    pending: list[int] = []
+    if parse_sps_with_poc(br, sps, poc, pending) != 0:
+        return []
+    width: int = sps.mb_width * 16 - sps.crop_left - sps.crop_right
+    height: int = sps.mb_height * 16 - sps.crop_top - sps.crop_bottom
+    if width <= 0 or height <= 0:
+        return []
+    return [width, height, sps.crop_left, sps.crop_top]
