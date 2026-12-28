@@ -18,6 +18,9 @@
   "latest": "v0.1.0",
   "versions": {
     "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_mediacodec/releases/download/v0.1.0/tigr_mediacodec-v0.1.0.zip",
+      "sha256": "129f5cd3dbc3b443fbead7d8b2daab56e6e739f1322c31ea3965fec539eb56cb",
+      "date": "2026-12-29",
       "dependencies": {
         "tigr_dmiv": "v0.3.17"
       }
